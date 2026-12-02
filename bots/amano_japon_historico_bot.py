@@ -13,7 +13,6 @@ from bots.amano_japon_bot import (
     TRACKING_POLARS_SCHEMA,
     TRANSACTIONS_HEADER_MAP,
     TRANSACTIONS_POLARS_SCHEMA,
-    AmanoJaponBot,
 )
 from core.base_bot import BaseBot
 from core.database import SQLServerManager
@@ -59,7 +58,7 @@ class AmanoJaponHistoricoBot(BaseBot):
         self._summary_stats: list[dict[str, object]] = []
 
     # -------------------------------------------------------------------------
-    # Lectura segura de encoding y normalización de nombres
+    # Lectura segura de encoding, comillas dobles y normalización
     # -------------------------------------------------------------------------
     @staticmethod
     def _read_csv_text(csv_path: Path) -> str:
@@ -73,6 +72,22 @@ class AmanoJaponHistoricoBot(BaseBot):
         return raw_bytes.decode("utf-8", errors="replace")
 
     @staticmethod
+    def _parse_csv_rows(text_content: str) -> list[list[str]]:
+        """
+        Parsea filas CSV y corrige exportaciones donde la línea completa viene
+        envuelta en comillas dobles externas: "Parking Lot,""Area ID"",..."
+        """
+        raw_rows = list(csv.reader(text_content.splitlines()))
+        normalized_rows: list[list[str]] = []
+        for row in raw_rows:
+            if len(row) == 1 and "," in row[0]:
+                unwrapped = next(csv.reader([row[0]]), row)
+                if len(unwrapped) > 1:
+                    row = unwrapped
+            normalized_rows.append(row)
+        return normalized_rows
+
+    @staticmethod
     def _normalize_sede(folder_name: str) -> str | None:
         key = " ".join(folder_name.lower().strip().replace("-", " ").split())
         return SEDE_FOLDER_ALIASES.get(key)
@@ -84,13 +99,6 @@ class AmanoJaponHistoricoBot(BaseBot):
 
     @staticmethod
     def _extract_date_from_filename(csv_path: Path) -> date | None:
-        """
-        Extrae fecha ancla desde cualquiera de los formatos de ExACT observados:
-        - IndisaLosConquistadoresTrackingReport_20240102_000000.csv -> 2024-01-02
-        - HCLCTrackingReport_20250905_000000.csv -> 2025-09-05
-        - 20250707_TrackingReport.csv -> 2025-07-07
-        - TrackingReport_20240101_000000.csv -> 2024-01-01
-        """
         stem = csv_path.stem
 
         iso_match = re.search(r"(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])", stem)
@@ -116,30 +124,35 @@ class AmanoJaponHistoricoBot(BaseBot):
 
         return None
 
-    def _validate_csv_matches_folder(
+    def _resolve_actual_report_type(
         self,
         csv_path: Path,
         expected_sede: str,
         expected_reporte: str,
-    ) -> None:
-        """Verifica que las cabeceras y el Parking Lot coincidan con la carpeta destino."""
+    ) -> str:
+        """
+        Valida sede y determina el tipo real de reporte según las columnas del archivo.
+        Si un archivo fue guardado en la carpeta equivocada (ej. transacciones dentro de tracking),
+        avisa y devuelve el tipo real para no perder sus datos.
+        """
         text_content = self._read_csv_text(csv_path)
-        reader = csv.reader(text_content.splitlines())
-        headers = next(reader, None)
-        first_row = next(reader, None)
+        rows = self._parse_csv_rows(text_content)
+        if not rows:
+            return expected_reporte
 
-        if not headers:
-            return
+        headers = [h.strip() for h in rows[0]]
+        first_row = rows[1] if len(rows) > 1 else None
+        header_set = set(headers)
 
-        header_set = {h.strip() for h in headers}
-        is_tracking_header = bool({"Exit Equipment", "Equipo de salida"} & header_set)
-        detected_reporte = "tracking" if is_tracking_header else "transacciones"
+        is_tracking = bool({"Exit Equipment", "Equipo de salida"} & header_set)
+        is_transactions = bool({"Payment Type", "Tipo de pago", "T-Total Number", "Número T-Total"} & header_set)
 
-        if detected_reporte != expected_reporte:
-            raise ValueError(
-                f"Inconsistencia de reporte en '{csv_path.name}': está en carpeta '{expected_reporte}', "
-                f"pero sus columnas pertenecen a '{detected_reporte}'."
-            )
+        if is_tracking:
+            detected_reporte = "tracking"
+        elif is_transactions:
+            detected_reporte = "transacciones"
+        else:
+            raise ValueError(f"Cabeceras no reconocidas en '{csv_path.name}': {headers[:6]}")
 
         if first_row and first_row[0].strip():
             detected_sede = PARKING_LOT_TO_SEDE.get(first_row[0].strip().lower())
@@ -148,6 +161,14 @@ class AmanoJaponHistoricoBot(BaseBot):
                     f"Inconsistencia de sede en '{csv_path.name}': está en carpeta '{expected_sede}', "
                     f"pero el contenido pertenece a '{detected_sede}' ('{first_row[0].strip()}')."
                 )
+
+        if detected_reporte != expected_reporte:
+            self.log.warning(
+                f"[{expected_sede.upper()}] '{csv_path.name}' estaba en '{expected_reporte}', "
+                f"pero sus columnas son de '{detected_reporte}'. Se reasigna automáticamente."
+            )
+
+        return detected_reporte
 
     # -------------------------------------------------------------------------
     # Fase 1: Descubrimiento de archivos en <dir>/<sede>/<reporte>/*.csv
@@ -158,9 +179,7 @@ class AmanoJaponHistoricoBot(BaseBot):
 
         root_param = self.params.get("dir", "").strip()
         if not root_param:
-            raise ValueError(
-                'Debes indicar la carpeta raíz con -p dir="old_data\\amano_japon"'
-            )
+            raise ValueError('Debes indicar la carpeta raíz con -p dir="old_data\\amano_japon"')
 
         root_dir = Path(root_param)
         if not root_dir.exists() or not root_dir.is_dir():
@@ -192,33 +211,33 @@ class AmanoJaponHistoricoBot(BaseBot):
                 continue
 
             for rep_dir in sorted(p for p in sede_dir.iterdir() if p.is_dir()):
-                reporte_key = self._normalize_reporte(rep_dir.name)
-                if not reporte_key:
-                    self.log.warning(
-                        f"[{sede_key.upper()}] Subcarpeta ignorada: {rep_dir.name}"
-                    )
-                    continue
-                if reporte_filter != "todos" and reporte_key != reporte_filter:
+                folder_reporte = self._normalize_reporte(rep_dir.name)
+                if not folder_reporte:
+                    self.log.warning(f"[{sede_key.upper()}] Subcarpeta ignorada: {rep_dir.name}")
                     continue
 
                 csv_files = sorted(rep_dir.rglob("*.csv"))
                 self.log.info(
-                    f"[{sede_key.upper()} - {reporte_key.upper()}] {len(csv_files)} CSV encontrado(s)."
+                    f"[{sede_key.upper()} - {folder_reporte.upper()}] {len(csv_files)} CSV encontrado(s)."
                 )
 
                 for csv_path in csv_files:
                     try:
-                        self._validate_csv_matches_folder(csv_path, sede_key, reporte_key)
-                        self._discovered_files.append((sede_key, reporte_key, csv_path))
+                        actual_reporte = self._resolve_actual_report_type(
+                            csv_path, sede_key, folder_reporte
+                        )
+                        if reporte_filter != "todos" and actual_reporte != reporte_filter:
+                            continue
+                        self._discovered_files.append((sede_key, actual_reporte, csv_path))
                         files.append(csv_path)
                     except Exception as exc:
                         self.log.error(f"Error validando {csv_path}: {exc}")
-                        self.record_error(sede_key, reporte_key, "N/A", str(exc))
+                        self.record_error(sede_key, folder_reporte, "N/A", str(exc))
 
         return files
 
     # -------------------------------------------------------------------------
-    # Fase 2: Detección de formato de fecha (DMY vs MDY), parseo y deduplicación
+    # Fase 2: Detección de formato de fecha (DMY vs MDY) y parseo vectorizado
     # -------------------------------------------------------------------------
     @staticmethod
     def _detect_date_format(
@@ -227,13 +246,6 @@ class AmanoJaponHistoricoBot(BaseBot):
         file_date: date | None = None,
         folder_default_fmt: str = "DMY",
     ) -> tuple[str, bool]:
-        """
-        Determina si el CSV usa 'DMY' (DD/MM/YYYY o DD-MM-YYYY) o 'MDY' (MM/DD/YYYY),
-        desacoplado completamente del idioma de las cabeceras:
-        - conquistadores: cabeceras EN + fechas MDY (1/2/2024, 12/26/2023)
-        - homecenter / plazuela: cabeceras EN + fechas DMY (2/1/2024, 21/12/2023)
-        - pld / quillota: cabeceras ES + fechas DMY con guiones (01-01-2024, 25-12-2023)
-        """
         samples: list[tuple[int, int, int]] = []
 
         for row in rows[:500]:
@@ -253,7 +265,6 @@ class AmanoJaponHistoricoBot(BaseBot):
                         return "MDY", True
                     samples.append((p1, p2, yr))
 
-        # Si los días están entre 1 y 12, desambiguamos contra la fecha del nombre del archivo
         if file_date is not None and samples:
             dmy_hits = sum(
                 1 for p1, p2, yr in samples
@@ -271,14 +282,85 @@ class AmanoJaponHistoricoBot(BaseBot):
         return folder_default_fmt, False
 
     @staticmethod
-    def _parse_datetime_by_format(raw: str | None, date_fmt: str) -> datetime | None:
-        if not raw:
-            return None
-        val = raw.strip()
-        if not val:
-            return None
+    def _polars_float_expr(col_name: str, default_zero: bool) -> pl.Expr:
+        """Expresión vectorizada equivalente a _parse_number_agnostic."""
+        s = pl.col(col_name).str.strip_chars()
+        both = s.str.contains(",") & s.str.contains(r"\.")
+        comma_last = s.str.find(",") > s.str.find(r"\.")
 
-        formats = (
+        cleaned = (
+            pl.when(s == "")
+            .then(None)
+            .when(both & comma_last)
+            .then(s.str.replace_all(r"\.", "").str.replace(",", "."))
+            .when(both & ~comma_last)
+            .then(s.str.replace_all(",", ""))
+            .when(s.str.contains(","))
+            .then(
+                pl.when(s.str.contains(r"^-?[1-9]\d*(,\d{3})+$"))
+                .then(s.str.replace_all(",", ""))
+                .otherwise(s.str.replace(",", "."))
+            )
+            .when(s.str.contains(r"\."))
+            .then(
+                pl.when(s.str.contains(r"^-?[1-9]\d*(\.\d{3})+$"))
+                .then(s.str.replace_all(r"\.", ""))
+                .otherwise(s)
+            )
+            .otherwise(s)
+        )
+        expr = cleaned.cast(pl.Float64).round(2)
+        return expr.fill_null(0.0) if default_zero else expr
+
+    def _parse_single_csv(
+        self,
+        sede_key: str,
+        report_key: str,
+        csv_path: Path,
+        folder_date_fmt: str,
+    ) -> tuple[pl.DataFrame, str, bool]:
+        schema = TRACKING_POLARS_SCHEMA if report_key == "tracking" else TRANSACTIONS_POLARS_SCHEMA
+        file_date = self._extract_date_from_filename(csv_path)
+
+        raw_text = self._read_csv_text(csv_path)
+        all_rows = self._parse_csv_rows(raw_text)
+
+        if len(all_rows) <= 1:
+            return pl.DataFrame(schema=schema), folder_date_fmt, False
+
+        raw_headers = [h.strip() for h in all_rows[0]]
+        data_rows = [r for r in all_rows[1:] if any(cell.strip() for cell in r)]
+        if not data_rows:
+            return pl.DataFrame(schema=schema), folder_date_fmt, False
+
+        header_map = TRACKING_HEADER_MAP if report_key == "tracking" else TRANSACTIONS_HEADER_MAP
+        canonical_headers = [header_map.get(h, "") for h in raw_headers]
+
+        unmapped = [h for h, c in zip(raw_headers, canonical_headers) if not c]
+        if unmapped:
+            raise ValueError(f"Columnas desconocidas en {csv_path.name}: {unmapped}")
+
+        date_fields = ("entry_date", "payment_date", "exit_date")
+        date_indices = [i for i, c in enumerate(canonical_headers) if c in date_fields]
+        date_fmt, confirmed = self._detect_date_format(
+            data_rows,
+            date_indices,
+            file_date=file_date,
+            folder_default_fmt=folder_date_fmt,
+        )
+
+        num_cols = len(canonical_headers)
+        padded_rows = [
+            r[:num_cols] if len(r) >= num_cols else r + [""] * (num_cols - len(r))
+            for r in data_rows
+        ]
+        col_data = {
+            col_name: [row[idx] for row in padded_rows]
+            for idx, col_name in enumerate(canonical_headers)
+        }
+        raw_df = pl.DataFrame(col_data, schema={c: pl.Utf8 for c in canonical_headers})
+
+        date_formats = (
             (
                 "%m/%d/%Y %H:%M",
                 "%m/%d/%Y %H:%M:%S",
@@ -297,96 +379,51 @@ class AmanoJaponHistoricoBot(BaseBot):
                 "%d-%m-%Y",
             )
         )
-        for fmt in formats:
-            try:
-                return datetime.strptime(val, fmt)
-            except ValueError:
-                continue
-        raise ValueError(f"Formato de fecha inesperado '{val}' (formato={date_fmt})")
 
-    @staticmethod
-    def _parse_number_agnostic(raw: str | None, default_zero: bool = True) -> float | None:
-        """
-        Soporta miles con punto ('1.200' en Quillota/PLD), miles con coma ('3,350' en
-        Conquistadores) y decimales estándar ('1500.00' / '1500,50').
-        """
-        if raw is None:
-            return 0.0 if default_zero else None
-        val = raw.strip()
-        if not val:
-            return 0.0 if default_zero else None
-
-        if "," in val and "." in val:
-            if val.rfind(",") > val.rfind("."):
-                cleaned = val.replace(".", "").replace(",", ".")
+        date_exprs: list[pl.Expr] = []
+        for d_col in date_fields:
+            if d_col in raw_df.columns:
+                cleaned_dt = pl.col(d_col).str.strip_chars()
+                parsed_dt = pl.coalesce(
+                    [cleaned_dt.str.to_datetime(fmt, strict=False) for fmt in date_formats]
+                ).cast(pl.Datetime("us"))
+                date_exprs.append(parsed_dt.alias(d_col))
             else:
-                cleaned = val.replace(",", "")
-        elif "," in val:
-            if val.count(",") > 1:
-                cleaned = val.replace(",", "")
-            else:
-                left, right = val.split(",")
-                cleaned = f"{left}{right}" if (len(right) == 3 and left.lstrip("-") != "0") else f"{left}.{right}"
-        elif "." in val:
-            if val.count(".") > 1:
-                cleaned = val.replace(".", "")
-            else:
-                left, right = val.split(".")
-                cleaned = f"{left}{right}" if (len(right) == 3 and left.lstrip("-") != "0") else val
-        else:
-            cleaned = val
+                date_exprs.append(pl.lit(None, dtype=pl.Datetime("us")).alias(d_col))
 
-        return round(float(cleaned), 2)
+        df = raw_df.with_columns(date_exprs)
 
-    @staticmethod
-    def _resolve_row_report_date(
-        report_key: str,
-        entry_dt: datetime | None,
-        payment_dt: datetime | None,
-        exit_dt: datetime | None,
-    ) -> date | None:
-        if report_key == "transacciones":
-            chosen = payment_dt or exit_dt or entry_dt
-        else:
-            chosen = exit_dt or payment_dt or entry_dt
-        return chosen.date() if chosen else None
+        # Verifica que ninguna fecha no vacía haya fallado al parsear
+        for d_col in date_fields:
+            if d_col in raw_df.columns:
+                bad_count = raw_df.select(
+                    (
+                        (pl.col(d_col).str.strip_chars() != "")
+                        & df[d_col].is_null()
+                    ).sum()
+                ).item()
+                if bad_count:
+                    raise ValueError(
+                        f"Formato de fecha inesperado en {csv_path.name} (columna={d_col}, formato={date_fmt})"
+                    )
 
-    def _parse_single_csv(
-        self,
-        sede_key: str,
-        report_key: str,
-        csv_path: Path,
-        folder_date_fmt: str,
-    ) -> tuple[pl.DataFrame, str, bool]:
-        schema = TRACKING_POLARS_SCHEMA if report_key == "tracking" else TRANSACTIONS_POLARS_SCHEMA
-        file_date = self._extract_date_from_filename(csv_path)
-
-        raw_text = self._read_csv_text(csv_path)
-        all_rows = list(csv.reader(raw_text.splitlines()))
-
-        if len(all_rows) <= 1:
-            return pl.DataFrame(schema=schema), folder_date_fmt, False
-
-        raw_headers = [h.strip() for h in all_rows[0]]
-        data_rows = [r for r in all_rows[1:] if any(cell.strip() for cell in r)]
-        if not data_rows:
-            return pl.DataFrame(schema=schema), folder_date_fmt, False
-
-        header_map = TRACKING_HEADER_MAP if report_key == "tracking" else TRANSACTIONS_HEADER_MAP
-        canonical_headers = [header_map.get(h, "") for h in raw_headers]
-
-        unmapped = [h for h, c in zip(raw_headers, canonical_headers) if not c]
-        if unmapped:
-            raise ValueError(f"Columnas desconocidas en {csv_path.name}: {unmapped}")
-
-        date_fields = {"entry_date", "payment_date", "exit_date"}
-        date_indices = [i for i, c in enumerate(canonical_headers) if c in date_fields]
-        date_fmt, confirmed = self._detect_date_format(
-            data_rows,
-            date_indices,
-            file_date=file_date,
-            folder_default_fmt=folder_date_fmt,
+        chosen_dt = (
+            pl.coalesce(["payment_date", "exit_date", "entry_date"])
+            if report_key == "transacciones"
+            else pl.coalesce(["exit_date", "payment_date", "entry_date"])
         )
+        df = df.with_columns(chosen_dt.dt.date().alias("fecha_reporte"))
+
+        skipped_no_date = df.filter(pl.col("fecha_reporte").is_null()).height
+        if skipped_no_date:
+            self.log.warning(
+                f"[{sede_key.upper()} - {report_key.upper()}] {csv_path.name}: "
+                f"{skipped_no_date} fila(s) omitida(s) sin ninguna fecha válida."
+            )
+            df = df.filter(pl.col("fecha_reporte").is_not_null())
+
+        if df.is_empty():
+            return pl.DataFrame(schema=schema), date_fmt, confirmed
 
         int_fields = {
             "area_id",
@@ -411,73 +448,47 @@ class AmanoJaponHistoricoBot(BaseBot):
             "fiscal_amount_3",
         }
 
-        sanitized_records: list[dict[str, object]] = []
-        skipped_no_date = 0
+        select_exprs: list[pl.Expr] = []
+        for col, dtype in schema.items():
+            if col == "sede":
+                select_exprs.append(pl.lit(sede_key, dtype=pl.Utf8).alias("sede"))
+            elif col == "fecha_reporte":
+                select_exprs.append(pl.col("fecha_reporte").cast(pl.Date))
+            elif col == "archivo_origen":
+                select_exprs.append(pl.lit(csv_path.name, dtype=pl.Utf8).alias("archivo_origen"))
+            elif col in date_fields:
+                select_exprs.append(pl.col(col).cast(pl.Datetime("us")))
+            elif col not in df.columns:
+                default_val = 0.0 if col in zero_float_fields else None
+                select_exprs.append(pl.lit(default_val, dtype=dtype).alias(col))
+            elif col in int_fields:
+                select_exprs.append(
+                    pl.col(col)
+                    .str.strip_chars()
+                    .str.replace_all(r"[,.]", "")
+                    .replace("", None)
+                    .cast(pl.Int64)
+                    .alias(col)
+                )
+            elif col in zero_float_fields:
+                select_exprs.append(self._polars_float_expr(col, default_zero=True).alias(col))
+            elif col in nullable_float_fields:
+                select_exprs.append(self._polars_float_expr(col, default_zero=False).alias(col))
+            else:
+                text_expr = (
+                    pl.col(col)
+                    .str.strip_chars()
+                    .str.replace_all(r"\s+", " ")
+                    .replace("", None)
+                )
+                if col in AMANO_JP_MAX_LENGTHS:
+                    text_expr = text_expr.str.slice(0, AMANO_JP_MAX_LENGTHS[col])
+                select_exprs.append(text_expr.cast(pl.Utf8).alias(col))
 
-        for raw_row in data_rows:
-            padded = raw_row + [""] * (len(canonical_headers) - len(raw_row))
-            raw_dict = dict(zip(canonical_headers, padded))
-
-            entry_dt = self._parse_datetime_by_format(raw_dict.get("entry_date"), date_fmt)
-            payment_dt = self._parse_datetime_by_format(raw_dict.get("payment_date"), date_fmt)
-            exit_dt = self._parse_datetime_by_format(raw_dict.get("exit_date"), date_fmt)
-
-            rep_date = self._resolve_row_report_date(report_key, entry_dt, payment_dt, exit_dt)
-            if rep_date is None:
-                skipped_no_date += 1
-                continue
-
-            clean_row: dict[str, object] = {}
-            for col in schema:
-                if col == "sede":
-                    clean_row[col] = sede_key
-                elif col == "fecha_reporte":
-                    clean_row[col] = rep_date
-                elif col == "archivo_origen":
-                    clean_row[col] = csv_path.name
-                elif col == "entry_date":
-                    clean_row[col] = entry_dt
-                elif col == "payment_date":
-                    clean_row[col] = payment_dt
-                elif col == "exit_date":
-                    clean_row[col] = exit_dt
-                elif col in int_fields:
-                    clean_row[col] = AmanoJaponBot._parse_exact_int(raw_dict.get(col))
-                elif col in zero_float_fields:
-                    clean_row[col] = self._parse_number_agnostic(raw_dict.get(col), default_zero=True)
-                elif col in nullable_float_fields:
-                    clean_row[col] = self._parse_number_agnostic(raw_dict.get(col), default_zero=False)
-                else:
-                    clean_row[col] = AmanoJaponBot._clean_text(raw_dict.get(col))
-
-            sanitized_records.append(clean_row)
-
-        if skipped_no_date:
-            self.log.warning(
-                f"[{sede_key.upper()} - {report_key.upper()}] {csv_path.name}: "
-                f"{skipped_no_date} fila(s) omitida(s) sin ninguna fecha válida."
-            )
-
-        if not sanitized_records:
-            return pl.DataFrame(schema=schema), date_fmt, confirmed
-
-        df = pl.DataFrame(sanitized_records, schema=schema)
-
-        truncate_exprs = [
-            pl.col(col).str.slice(0, max_len).alias(col)
-            for col, max_len in AMANO_JP_MAX_LENGTHS.items()
-            if col in df.columns
-        ]
-        if truncate_exprs:
-            df = df.with_columns(truncate_exprs)
-
+        df = df.select(select_exprs)
         return df, date_fmt, confirmed
 
     def transform(self, files: list[Path]) -> list[tuple[str, str, str, pl.DataFrame]]:
-        """
-        Consolida los CSV por (sede, reporte), elimina duplicados entre archivos
-        y particiona los lotes por fecha_reporte (YYYY-MM-DD).
-        """
         desde_str = self.params.get("desde", "").strip()
         hasta_str = self.params.get("hasta", "").strip()
         desde_dt = datetime.strptime(desde_str, "%Y-%m-%d").date() if desde_str else None
@@ -653,5 +664,4 @@ class AmanoJaponHistoricoBot(BaseBot):
         )
 
     def cleanup(self, files: list[Path]) -> None:
-        """Protección: nunca borra los CSV históricos de old_data."""
         self.log.info("Los archivos históricos originales se conservan intactos en disco.")
