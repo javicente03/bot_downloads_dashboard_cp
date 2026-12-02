@@ -307,3 +307,22 @@ class SQLServerManager:
                 completed.add(key)
 
         return completed, latest_map
+
+    @staticmethod
+    def get_existing_report_dates(
+        table_name: str,
+        sede: str,
+        schema: str = "dbo",
+    ) -> set[str]:
+        """Retorna el conjunto de fechas (YYYY-MM-DD) ya cargadas para una sede en la tabla."""
+        query = text(f"""
+            SELECT DISTINCT CONVERT(varchar(10), fecha_reporte, 23) AS fecha
+            FROM [{schema}].[{table_name}]
+            WHERE sede = :sede
+        """)
+
+        def _op(connection):
+            rows = connection.execute(query, {"sede": sede}).scalars().all()
+            return {str(r) for r in rows if r}
+
+        return SQLServerManager._run_with_retry(_op)
