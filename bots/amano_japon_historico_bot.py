@@ -74,14 +74,22 @@ class AmanoJaponHistoricoBot(BaseBot):
     @staticmethod
     def _parse_csv_rows(text_content: str) -> list[list[str]]:
         """
-        Parsea filas CSV y corrige exportaciones donde la línea completa viene
-        envuelta en comillas dobles externas: "Parking Lot,""Area ID"",..."
+        Parsea filas CSV soportando delimitador ',' o ';' (Excel en español)
+        y corrige líneas envueltas en comillas dobles externas.
         """
-        raw_rows = list(csv.reader(text_content.splitlines()))
+        lines = text_content.splitlines()
+        if not lines:
+            return []
+
+        first_line = lines[0]
+        delimiter = ";" if first_line.count(";") > first_line.count(",") else ","
+        raw_rows = list(csv.reader(lines, delimiter=delimiter))
+
         normalized_rows: list[list[str]] = []
         for row in raw_rows:
-            if len(row) == 1 and "," in row[0]:
-                unwrapped = next(csv.reader([row[0]]), row)
+            if len(row) == 1 and ("," in row[0] or ";" in row[0]):
+                inner_delim = ";" if row[0].count(";") > row[0].count(",") else ","
+                unwrapped = next(csv.reader([row[0]], delimiter=inner_delim), row)
                 if len(unwrapped) > 1:
                     row = unwrapped
             normalized_rows.append(row)
