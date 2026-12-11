@@ -56,6 +56,8 @@ class Settings(BaseSettings):
     XOFFICE_INDISA_PASS: str = ""
     XOFFICE_RECOLETA_USER: str = ""
     XOFFICE_RECOLETA_PASS: str = ""
+    XOFFICE_UANDES_USER: str = ""
+    XOFFICE_UANDES_PASS: str = ""
 
     # Credenciales Amano Japón (ExACT)
     AMANO_JP_PLD_USER: str = ""
@@ -131,6 +133,12 @@ class Settings(BaseSettings):
                 "base_url": "https://20.20.20.100",
                 "user": self.XOFFICE_RECOLETA_USER,
                 "password": self.XOFFICE_RECOLETA_PASS,
+            },
+            "uandes": {
+                "nombre": "Clinica Uandes",
+                "base_url": "https://172.16.85.40",
+                "user": self.XOFFICE_UANDES_USER,
+                "password": self.XOFFICE_UANDES_PASS,
             },
         }
 

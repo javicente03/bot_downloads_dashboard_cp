@@ -49,6 +49,11 @@ DATE_INPUTS_CONFIG: dict[str, dict[str, tuple[str, str]]] = {
         "tickets": ("26486473f3d59ae7bc7b86b9e4390ea2_date", "54d5f1898139aafd330a84ae3e1edf31_date"),
         "descuentos": ("3dab292151dd7c9f52c2bdd42c993710_date", "1362f0581e7a2a359cf28918b76b04b0_date"),
     },
+    "uandes": {
+        "ventas": ("968d00eb938e673ff9dba3e14e8dfe0a_date", "6e23be3e195c1150d80ce2457ae8bbd0_date"),
+        "tickets": ("26486473f3d59ae7bc7b86b9e4390ea2_date", "54d5f1898139aafd330a84ae3e1edf31_date"),
+        "descuentos": ("3dab292151dd7c9f52c2bdd42c993710_date", "1362f0581e7a2a359cf28918b76b04b0_date"),
+    },
 }
 
 TABLE_COLUMNS: dict[str, list[str]] = {
@@ -308,7 +313,7 @@ class AmanoEuropaBot(BaseBot):
         files: list[Path] = []
         for path in sorted(local_dir.rglob("*.csv")):
             fname = path.stem.lower()
-            sede_key = next((k for k in ("pichimapu", "indisa", "recoleta") if k in fname), None)
+            sede_key = next((k for k in ("pichimapu", "indisa", "recoleta", "uandes") if k in fname), None)
             report_key = next((k for k in ("tickets", "ventas", "descuentos") if k in fname), None)
             if not (sede_key and report_key):
                 self.log.warning(f"Archivo ignorado (no identifica sede/reporte en nombre): {path.name}")
@@ -634,7 +639,7 @@ class AmanoEuropaBot(BaseBot):
         if not self._batch_items and files:
             for path in files:
                 fname = path.stem.lower()
-                sede_key = next((k for k in ("pichimapu", "indisa", "recoleta") if k in fname), None)
+                sede_key = next((k for k in ("pichimapu", "indisa", "recoleta", "uandes") if k in fname), None)
                 report_key = next((k for k in ("tickets", "ventas", "descuentos") if k in fname), None)
                 if sede_key and report_key:
                     self._batch_items.append((sede_key, report_key, path))
