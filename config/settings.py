@@ -136,7 +136,7 @@ class Settings(BaseSettings):
             },
             "uandes": {
                 "nombre": "Clinica Uandes",
-                "base_url": "https://172.16.85.40",
+                "base_url": "https://10.189.189.33",
                 "user": self.XOFFICE_UANDES_USER,
                 "password": self.XOFFICE_UANDES_PASS,
             },
