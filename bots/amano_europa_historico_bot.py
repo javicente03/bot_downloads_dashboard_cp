@@ -445,6 +445,8 @@ class AmanoEuropaHistoricoBot(BaseBot):
         total_inserted = 0
         inserted_days = 0
         skipped_days = 0
+        dry_run_insert_days = 0
+        dry_run_insert_rows = 0
 
         for sede_key, reporte_key, day_iso, day_df in batches:
             table_name = REPORTS_CONFIG[reporte_key]["table"]
@@ -470,6 +472,8 @@ class AmanoEuropaHistoricoBot(BaseBot):
                 continue
 
             if dry_run:
+                dry_run_insert_days += 1
+                dry_run_insert_rows += day_df.height
                 self._summary_stats.append({
                     "sede": sede_key,
                     "reporte": reporte_key,
@@ -502,7 +506,14 @@ class AmanoEuropaHistoricoBot(BaseBot):
                 self.log.error(f"[{sede_key.upper()} - {reporte_key.upper()}] Error en {day_iso}: {exc}")
                 self.record_error(sede_key, reporte_key, day_iso, str(exc))
 
-        self._print_summary_table(dry_run, inserted_days, skipped_days, total_inserted)
+        self._print_summary_table(
+            dry_run,
+            inserted_days,
+            skipped_days,
+            total_inserted,
+            dry_run_insert_days,
+            dry_run_insert_rows,
+        )
         return total_inserted
 
     def _print_summary_table(
@@ -511,6 +522,8 @@ class AmanoEuropaHistoricoBot(BaseBot):
         inserted_days: int,
         skipped_days: int,
         total_inserted: int,
+        dry_run_insert_days: int = 0,
+        dry_run_insert_rows: int = 0,
     ) -> None:
         title = "Resumen Simulación Histórica (DRY-RUN)" if dry_run else "Resumen Carga Histórica Amano Europa"
         table = Table(title=title)
@@ -532,10 +545,16 @@ class AmanoEuropaHistoricoBot(BaseBot):
             table.add_row("...", "...", f"(+{len(self._summary_stats) - 45} lotes más)", "...", "...")
 
         console.print(table)
-        console.print(
-            f"[bold]Totales:[/bold] Días cargados={inserted_days} | "
-            f"Días omitidos por ya existir={skipped_days} | Filas insertadas={total_inserted:,}"
-        )
+        if dry_run:
+            console.print(
+                f"[bold]Simulación:[/bold] Lotes a insertar={dry_run_insert_days} ({dry_run_insert_rows:,} filas) | "
+                f"Lotes omitidos por ya existir={skipped_days}"
+            )
+        else:
+            console.print(
+                f"[bold]Totales:[/bold] Días cargados={inserted_days} | "
+                f"Días omitidos por ya existir={skipped_days} | Filas insertadas={total_inserted:,}"
+            )
 
     def cleanup(self, files: list[Path]) -> None:
         self.log.info("Los archivos históricos originales se conservan intactos en disco.")
