@@ -127,6 +127,7 @@ def run_bot(
 @app.command("auto-sync")
 def auto_sync(
     bot: str = typer.Option("todos", "--bot", "-b", help="Robot específico o 'todos'"),
+    sede: str = typer.Option("todas", "--sede", help="Filtrar por una sede específica (ej: indisa, pichimapu)"),
     lookback_days: int = typer.Option(
         settings.AUTO_RETRY_LOOKBACK_DAYS,
         "--lookback-days",
@@ -156,6 +157,22 @@ def auto_sync(
 
     started_at = time.monotonic()
     target_bots = set(_resolve_target_bots(bot))
+    sede_filter = sede.lower().strip()
+
+    if sede_filter != "todas":
+        valid_sedes = {
+            s_name
+            for b_name, s_name, _ in settings.expected_pipeline_matrix
+            if b_name in target_bots
+        }
+        if sede_filter not in valid_sedes:
+            opciones = ", ".join(sorted(valid_sedes)) if valid_sedes else "ninguna"
+            console.print(
+                f"[bold red]Error:[/bold red] La sede '{sede}' no aplica para bot='{bot}'. "
+                f"Opciones válidas: {opciones}"
+            )
+            raise typer.Exit(code=1)
+
     yesterday = datetime.now().date() - timedelta(days=1)
     start_day = yesterday - timedelta(days=lookback_days - 1)
 
@@ -176,6 +193,8 @@ def auto_sync(
         for b_name, s_name, r_name in settings.expected_pipeline_matrix:
             if b_name not in target_bots:
                 continue
+            if sede_filter != "todas" and s_name != sede_filter:
+                continue
             total_expected += 1
             key = (b_name, s_name, r_name, day_iso)
             if key not in completed_keys:
@@ -186,7 +205,7 @@ def auto_sync(
     if not pending_items:
         elapsed = time.monotonic() - started_at
         console.print(
-            f"[bold green]Todo al día ({start_iso} -> {end_iso}). "
+            f"[bold green]Todo al día ({start_iso} -> {end_iso} | sede={sede_filter}). "
             f"Sin días pendientes ni errores.[/bold green]"
         )
         if notify and not dry_run:
@@ -201,7 +220,12 @@ def auto_sync(
             )
         return
 
-    table = Table(title=f"Pendientes detectados ({start_iso} -> {end_iso}): {len(pending_items)} reporte(s)")
+    table = Table(
+        title=(
+            f"Pendientes detectados ({start_iso} -> {end_iso} | sede={sede_filter}): "
+            f"{len(pending_items)} reporte(s)"
+        )
+    )
     table.add_column("Fecha", style="yellow")
     table.add_column("Bot", style="cyan")
     table.add_column("Sede")
@@ -319,6 +343,8 @@ def backfill_range(
 
     target_bots = _resolve_target_bots(bot)
     total_days = (end_dt - start_dt).days + 1
+    sede_filter = sede.lower().strip()
+    reporte_filter = reporte.lower().strip()
 
     completed_keys: set[tuple[str, str, str, str]] = set()
     if skip_completed:
@@ -335,7 +361,7 @@ def backfill_range(
 
     console.print(
         f"[bold cyan]Iniciando Backfill:[/bold cyan] {desde} -> {hasta} ({total_days} días) | "
-        f"Bots: {', '.join(target_bots)} | skip_completed={skip_completed}"
+        f"Bots: {', '.join(target_bots)} | sede={sede_filter} | skip_completed={skip_completed}"
     )
 
     executed_count = 0
@@ -349,18 +375,24 @@ def backfill_range(
 
         for bot_name in target_bots:
             bot_matrix = expected_by_bot.get(bot_name, [])
+            filtered_matrix = [
+                (s, r)
+                for s, r in bot_matrix
+                if (sede_filter == "todas" or s == sede_filter)
+                and (reporte_filter == "todos" or r == reporte_filter)
+            ]
             if (
                 skip_completed
-                and sede == "todas"
-                and reporte == "todos"
-                and bot_matrix
-                and all((bot_name, s, r, day_iso) in completed_keys for s, r in bot_matrix)
+                and filtered_matrix
+                and all((bot_name, s, r, day_iso) in completed_keys for s, r in filtered_matrix)
             ):
-                console.print(f"[dim]Saltando {bot_name} ({day_iso}): todas sus sedes/reportes ya OK/SIN_DATOS.[/dim]")
+                console.print(
+                    f"[dim]Saltando {bot_name} ({day_iso} | sede={sede_filter}): ya OK/SIN_DATOS.[/dim]"
+                )
                 skipped_count += 1
                 continue
 
-            params = _build_bot_params(bot_name, day_iso, sede, reporte, headless)
+            params = _build_bot_params(bot_name, day_iso, sede_filter, reporte_filter, headless)
             try:
                 bot_instance = BOT_REGISTRY[bot_name](params=params)
                 asyncio.run(bot_instance.run(keep_files=keep_files))
